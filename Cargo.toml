@@ -12,4 +12,10 @@ image = "0.24"
 [target.'cfg(target_os = "macos")'.dependencies]
 cocoa = "0.25"
 objc = "0.2"
+libc = "0.2"
+
+# The old `objc` crate checks `feature = "cargo-clippy"` inside macros.
+# Declare it so rustc's unexpected_cfgs lint stays quiet.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cargo-clippy"))'] }
 

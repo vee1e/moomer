@@ -45,8 +45,28 @@ The following Rust crates are used:
 ## Running
 
 ```bash
+$ cargo build --release
 $ cargo run --release
 ```
 
 The application will immediately capture your screen and display it in fullscreen mode. Use your trackpad or mouse to zoom and pan around the screenshot.
+
+### Install to PATH (needed for Raycast)
+
+Raycast scripts usually resolve `moomer` via `~/.local/bin`. After every rebuild:
+
+```bash
+$ cargo build --release
+$ cp -f target/release/moomer ~/.local/bin/moomer
+```
+
+### Raycast Script Command
+
+Import or paste `scripts/moomer-raycast.sh` as a Raycast Script Command:
+
+- **Mode:** Silent  
+- Runs `~/.local/bin/moomer` detached (`nohup`) so Raycast doesn’t kill the overlay  
+- Logs: `/tmp/moomer.log` and `/tmp/moomer.raycast.out`
+
+If Raycast “does nothing”, check those logs — a stale `~/.local/bin/moomer` was a common cause (it crashed on launch).
 
