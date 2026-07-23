@@ -42,6 +42,18 @@ The following Rust crates are used:
 - `pixels` - Pixel buffer rendering
 - `image` - Image processing
 
+### CI / tests
+
+GitHub Actions (Linux) runs:
+
+```bash
+$ cargo fmt --all -- --check
+$ cargo clippy --lib -- -D warnings
+$ cargo test --lib
+```
+
+Platform-independent logic lives in `src/lib.rs` so those jobs do not need macOS or a display.
+
 ## Running
 
 ```bash

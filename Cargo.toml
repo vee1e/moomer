@@ -3,6 +3,14 @@ name = "moomer"
 version = "0.1.0"
 edition = "2021"
 
+[lib]
+name = "moomer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "moomer"
+path = "src/main.rs"
+
 [dependencies]
 screenshots = "0.8"
 winit = "0.28"

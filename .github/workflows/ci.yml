@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  fmt:
+    name: cargo fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  # Pure logic only — no windowing / screenshot deps, runs on Linux.
+  lib:
+    name: clippy + test (lib)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # --lib only: pure logic, no GUI binary. (Do not use --all-targets / --tests
+      # here — those also compile the macOS-only binary target.)
+      - name: Clippy (lib)
+        run: cargo clippy --lib -- -D warnings
+      - name: Tests (lib)
+        run: cargo test --lib
