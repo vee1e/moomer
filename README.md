@@ -21,8 +21,8 @@ $ cargo run --release
 
 ## Features
 
-- Takes a screenshot of your primary display on startup
-- Fullscreen viewing without window decorations
+- Zooms **only the display under the cursor** at launch (works with external monitors)
+- Fullscreen overlay on that monitor
 - Smooth zoom with trackpad gestures
 - Native macOS trackpad support
 - Pan by clicking and dragging
@@ -49,7 +49,7 @@ $ cargo build --release
 $ cargo run --release
 ```
 
-The application will immediately capture your screen and display it in fullscreen mode. Use your trackpad or mouse to zoom and pan around the screenshot.
+The application captures the display under your mouse cursor and covers that monitor with a fullscreen overlay. Use your trackpad or mouse to zoom and pan.
 
 ### Install to PATH (needed for Raycast)
 

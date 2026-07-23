@@ -1,15 +1,18 @@
 use pixels::{Pixels, SurfaceTexture};
 use screenshots::Screen;
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::Mutex;
 use std::time::Instant;
 use winit::{
-    dpi::PhysicalPosition,
+    dpi::{PhysicalPosition, PhysicalSize},
     event::{ElementState, Event, MouseScrollDelta, TouchPhase, VirtualKeyCode, WindowEvent},
     event_loop::{ControlFlow, EventLoop},
-    window::WindowBuilder,
+    window::{Window, WindowBuilder, WindowId},
 };
+#[cfg(target_os = "macos")]
+use winit::platform::macos::MonitorHandleExtMacOS;
 
 /// Dual log: stderr + /tmp/moomer.log (so hotkey / Raycast launches still leave a trail).
 static LOG_FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
@@ -492,7 +495,10 @@ mod macos {
     ///
     /// Avoids `set_simple_fullscreen` (that mutates app-wide presentation
     /// options and tends to bounce you onto the launcher's Space).
-    pub fn configure_overlay_window(window: &Window) {
+    ///
+    /// `preferred_ns_screen` — when set (from `MonitorHandleExtMacOS::ns_screen`),
+    /// the overlay is forced onto that display. Essential for multi-monitor.
+    pub fn configure_overlay_window(window: &Window, preferred_ns_screen: Option<*mut std::ffi::c_void>) {
         unsafe {
             let ns_window = window.ns_window() as id;
             log(format!(
@@ -536,25 +542,85 @@ mod macos {
             let _: () = msg_send![ns_window, setOpaque: YES];
             let _: () = msg_send![ns_window, setHasShadow: NO];
 
-            // Cover the screen the window is on (no simple_fullscreen side effects).
-            let screen: id = msg_send![ns_window, screen];
-            let screen = if screen == nil {
-                let screens: id = msg_send![class!(NSScreen), screens];
-                let main: id = msg_send![screens, objectAtIndex: 0usize];
-                main
-            } else {
-                screen
+            // Prefer the explicit NSScreen for this monitor; fall back to geometry match.
+            let screen: id = match preferred_ns_screen {
+                Some(ptr) if !ptr.is_null() => ptr as id,
+                _ => screen_for_window(ns_window),
             };
             if screen != nil {
                 let frame: cocoa::foundation::NSRect = msg_send![screen, frame];
                 log(format!(
-                    "configure_overlay_window: setFrame screen ({:.0},{:.0} {:.0}x{:.0})",
-                    frame.origin.x, frame.origin.y, frame.size.width, frame.size.height
+                    "configure_overlay_window: setFrame screen ({:.0},{:.0} {:.0}x{:.0}) preferred={}",
+                    frame.origin.x,
+                    frame.origin.y,
+                    frame.size.width,
+                    frame.size.height,
+                    preferred_ns_screen.is_some()
                 ));
                 let _: () = msg_send![ns_window, setFrame: frame display: YES];
+            } else {
+                log("configure_overlay_window: WARNING no NSScreen matched");
             }
 
             dump_window_state("configure_overlay_window: AFTER", ns_window);
+        }
+    }
+
+    /// Pick the NSScreen that contains the window center; fall back to deepest screen match
+    /// by frame intersection, then main screen. Critical for multi-monitor overlays.
+    unsafe fn screen_for_window(ns_window: id) -> id {
+        let screens: id = msg_send![class!(NSScreen), screens];
+        if screens == nil {
+            return nil;
+        }
+        let count: usize = msg_send![screens, count];
+        if count == 0 {
+            return nil;
+        }
+
+        let win_frame: cocoa::foundation::NSRect = msg_send![ns_window, frame];
+        let cx = win_frame.origin.x + win_frame.size.width / 2.0;
+        let cy = win_frame.origin.y + win_frame.size.height / 2.0;
+
+        // Prefer screen whose frame contains the window center.
+        for i in 0..count {
+            let s: id = msg_send![screens, objectAtIndex: i];
+            let f: cocoa::foundation::NSRect = msg_send![s, frame];
+            if cx >= f.origin.x
+                && cy >= f.origin.y
+                && cx < f.origin.x + f.size.width
+                && cy < f.origin.y + f.size.height
+            {
+                return s;
+            }
+        }
+
+        // Next: largest intersection area with window frame.
+        let mut best: id = nil;
+        let mut best_area = -1.0f64;
+        for i in 0..count {
+            let s: id = msg_send![screens, objectAtIndex: i];
+            let f: cocoa::foundation::NSRect = msg_send![s, frame];
+            let x0 = win_frame.origin.x.max(f.origin.x);
+            let y0 = win_frame.origin.y.max(f.origin.y);
+            let x1 = (win_frame.origin.x + win_frame.size.width).min(f.origin.x + f.size.width);
+            let y1 = (win_frame.origin.y + win_frame.size.height).min(f.origin.y + f.size.height);
+            let area = (x1 - x0).max(0.0) * (y1 - y0).max(0.0);
+            if area > best_area {
+                best_area = area;
+                best = s;
+            }
+        }
+        if best != nil && best_area > 0.0 {
+            return best;
+        }
+
+        // Last resort: main screen (index 0 is not always main; use NSScreen.mainScreen).
+        let main: id = msg_send![class!(NSScreen), mainScreen];
+        if main != nil {
+            main
+        } else {
+            msg_send![screens, objectAtIndex: 0usize]
         }
     }
 
@@ -573,6 +639,103 @@ mod macos {
             size.width, size.height, outer.width, outer.height
         ));
     }
+
+    /// Global mouse position in AppKit/CG display coordinates (points; origin bottom-left of main).
+    pub fn cursor_screen_point() -> (i32, i32) {
+        unsafe {
+            let pt: cocoa::foundation::NSPoint = msg_send![class!(NSEvent), mouseLocation];
+            let x = pt.x.round() as i32;
+            let y = pt.y.round() as i32;
+            log(format!("cursor_screen_point: ({x}, {y})"));
+            (x, y)
+        }
+    }
+
+    /// CGDirectDisplayID of the NSScreen that currently contains the mouse cursor.
+    /// Prefer this over coordinate→display guesses; frame hit-test is authoritative.
+    pub fn display_id_under_cursor() -> Option<u32> {
+        unsafe {
+            let pt: cocoa::foundation::NSPoint = msg_send![class!(NSEvent), mouseLocation];
+            log(format!(
+                "display_id_under_cursor: mouseLocation=({:.1}, {:.1})",
+                pt.x, pt.y
+            ));
+
+            let screens: id = msg_send![class!(NSScreen), screens];
+            if screens == nil {
+                return None;
+            }
+            let count: usize = msg_send![screens, count];
+            let key = NSString::alloc(nil).init_str("NSScreenNumber");
+
+            for i in 0..count {
+                let s: id = msg_send![screens, objectAtIndex: i];
+                let f: cocoa::foundation::NSRect = msg_send![s, frame];
+                let inside = pt.x >= f.origin.x
+                    && pt.y >= f.origin.y
+                    && pt.x < f.origin.x + f.size.width
+                    && pt.y < f.origin.y + f.size.height;
+                let desc: id = msg_send![s, deviceDescription];
+                let num_obj: id = if desc != nil {
+                    msg_send![desc, objectForKey: key]
+                } else {
+                    nil
+                };
+                let display_id: u32 = if num_obj != nil {
+                    let v: u64 = msg_send![num_obj, unsignedLongLongValue];
+                    v as u32
+                } else {
+                    0
+                };
+                log(format!(
+                    "display_id_under_cursor: screen[{i}] id={display_id} frame=({:.0},{:.0} {:.0}x{:.0}) contains_cursor={inside}",
+                    f.origin.x, f.origin.y, f.size.width, f.size.height
+                ));
+                if inside && display_id != 0 {
+                    log(format!(
+                        "display_id_under_cursor: picked display_id={display_id}"
+                    ));
+                    return Some(display_id);
+                }
+            }
+            log("display_id_under_cursor: no NSScreen contains cursor");
+            None
+        }
+    }
+
+    /// NSScreen* for a CGDirectDisplayID (for setFrame on the correct monitor).
+    pub fn ns_screen_for_display_id(display_id: u32) -> Option<*mut std::ffi::c_void> {
+        unsafe {
+            let screens: id = msg_send![class!(NSScreen), screens];
+            if screens == nil {
+                return None;
+            }
+            let count: usize = msg_send![screens, count];
+            let key = NSString::alloc(nil).init_str("NSScreenNumber");
+            for i in 0..count {
+                let s: id = msg_send![screens, objectAtIndex: i];
+                let desc: id = msg_send![s, deviceDescription];
+                if desc == nil {
+                    continue;
+                }
+                let num_obj: id = msg_send![desc, objectForKey: key];
+                if num_obj == nil {
+                    continue;
+                }
+                let v: u64 = msg_send![num_obj, unsignedLongLongValue];
+                if v as u32 == display_id {
+                    log(format!(
+                        "ns_screen_for_display_id: found display_id={display_id} at index {i}"
+                    ));
+                    return Some(s as *mut std::ffi::c_void);
+                }
+            }
+            log(format!(
+                "ns_screen_for_display_id: no NSScreen for display_id={display_id}"
+            ));
+            None
+        }
+    }
 }
 
 struct ViewState {
@@ -580,7 +743,10 @@ struct ViewState {
     offset_x: f32,
     offset_y: f32,
     drag_start: Option<(f32, f32)>,
+    /// Cursor in the window that last saw pointer motion (physical pixels).
     last_cursor_pos: (f32, f32),
+    /// Window that owns `last_cursor_pos` / active drag.
+    active_window: Option<WindowId>,
 }
 
 impl ViewState {
@@ -591,7 +757,163 @@ impl ViewState {
             offset_y: 0.0,
             drag_start: None,
             last_cursor_pos: (0.0, 0.0),
+            active_window: None,
         }
+    }
+}
+
+/// One fullscreen overlay: screenshot + window + GPU surface for a single display.
+struct Overlay {
+    window: Window,
+    pixels: Pixels,
+    surface_width: u32,
+    surface_height: u32,
+    screenshot: image::RgbaImage,
+    is_primary: bool,
+    display_id: u32,
+}
+
+impl Overlay {
+    fn id(&self) -> WindowId {
+        self.window.id()
+    }
+}
+
+struct CapturedDisplay {
+    image: image::RgbaImage,
+    id: u32,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    is_primary: bool,
+}
+
+fn physical_dims(cap: &CapturedDisplay) -> (u32, u32) {
+    // Prefer actual capture size (physical pixels); fall back to logical * scale.
+    let w = cap.image.width();
+    let h = cap.image.height();
+    if w > 0 && h > 0 {
+        (w, h)
+    } else {
+        (
+            (cap.width as f32 * cap.scale_factor).round() as u32,
+            (cap.height as f32 * cap.scale_factor).round() as u32,
+        )
+    }
+}
+
+/// Match a winit monitor to a captured display.
+/// On macOS, require exact CGDirectDisplayID match — fuzzy size matching is dangerous
+/// when only one capture exists (it would glue an external capture onto the laptop).
+fn match_capture_for_monitor(
+    monitor: &winit::monitor::MonitorHandle,
+    captures: &[CapturedDisplay],
+    used: &[bool],
+) -> Option<usize> {
+    #[cfg(target_os = "macos")]
+    {
+        let native = monitor.native_id();
+        return captures
+            .iter()
+            .enumerate()
+            .find(|(i, c)| !used[*i] && c.id == native)
+            .map(|(i, _)| i);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Fallback: physical size + origin (non-macOS only).
+        let msize = monitor.size();
+        let mpos = monitor.position();
+        let scale = monitor.scale_factor();
+        let mon_logical_w = (msize.width as f64 / scale).round() as i64;
+        let mon_logical_h = (msize.height as f64 / scale).round() as i64;
+
+        let mut best: Option<(usize, i64)> = None;
+        for (i, cap) in captures.iter().enumerate() {
+            if used[i] {
+                continue;
+            }
+            let (pw, ph) = physical_dims(cap);
+            let dw = (pw as i64 - msize.width as i64).abs();
+            let dh = (ph as i64 - msize.height as i64).abs();
+            let dlw = (cap.width as i64 - mon_logical_w).abs();
+            let dlh = (cap.height as i64 - mon_logical_h).abs();
+            let expected_x = (cap.x as f64 * cap.scale_factor as f64).round() as i64;
+            let expected_y = (cap.y as f64 * cap.scale_factor as f64).round() as i64;
+            let dpos = (expected_x - mpos.x as i64).abs() + (expected_y - mpos.y as i64).abs();
+            let score = (dw + dh).min(dlw + dlh) * 1000 + dpos;
+            // Reject clearly wrong matches (e.g. 2560 capture onto 1512 monitor).
+            if score > 200_000 {
+                continue;
+            }
+            if best.map(|(_, s)| score < s).unwrap_or(true) {
+                best = Some((i, score));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+}
+
+fn request_redraw_all(overlays: &[Overlay]) {
+    for o in overlays {
+        o.window.request_redraw();
+    }
+}
+
+fn force_all_front(overlays: &[Overlay]) {
+    #[cfg(target_os = "macos")]
+    {
+        // Key the primary (or first) window; orderFront all so every display is covered.
+        for o in overlays {
+            macos::force_overlay_front(&o.window);
+        }
+        if let Some(primary) = overlays.iter().find(|o| o.is_primary).or_else(|| overlays.first())
+        {
+            macos::force_overlay_front(&primary.window);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        for o in overlays {
+            o.window.focus_window();
+        }
+    }
+}
+
+fn restore_and_exit(
+    previous_app: &Option<macos_previous::PreviousApp>,
+    control_flow: &mut ControlFlow,
+) {
+    #[cfg(target_os = "macos")]
+    if let Some(app) = previous_app {
+        log(format!(
+            "event: restoring previous app {} (pid {})",
+            app.name, app.pid
+        ));
+        macos::activate_app_by_pid(app.pid);
+    } else {
+        log("event: no previous_app to restore");
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = previous_app;
+    *control_flow = ControlFlow::Exit;
+}
+
+// Thin alias so restore_and_exit can mention PreviousApp on non-mac stubs.
+#[cfg(target_os = "macos")]
+mod macos_previous {
+    pub use super::macos::PreviousApp;
+}
+
+#[cfg(not(target_os = "macos"))]
+mod macos_previous {
+    #[derive(Clone, Debug)]
+    pub struct PreviousApp {
+        pub pid: i32,
+        pub name: String,
     }
 }
 
@@ -612,12 +934,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     #[cfg(not(target_os = "macos"))]
-    #[allow(unused_variables)]
-    let previous_app: Option<()> = None;
+    let previous_app: Option<macos_previous::PreviousApp> = None;
 
     log("main: listing screens");
     let screens = Screen::all()?;
     log(format!("main: found {} screen(s)", screens.len()));
+    if screens.is_empty() {
+        return Err("No screens found".into());
+    }
     for (i, s) in screens.iter().enumerate() {
         let d = &s.display_info;
         log(format!(
@@ -625,17 +949,91 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             d.id, d.width, d.height, d.scale_factor, d.x, d.y, d.is_primary
         ));
     }
-    let screen = screens.first().ok_or("No screens found")?;
-    log("main: capturing primary screen…");
-    let capture_start = Instant::now();
-    let img_buffer = screen.capture()?;
+
+    // Only zoom the display under the cursor (falls back to primary).
+    let target_screen = {
+        #[cfg(target_os = "macos")]
+        {
+            let by_id = macos::display_id_under_cursor().and_then(|id| {
+                screens
+                    .iter()
+                    .find(|s| s.display_info.id == id)
+                    .copied()
+            });
+            if let Some(s) = by_id {
+                log(format!(
+                    "main: target display under cursor = id={} primary={} {}x{} @ ({},{})",
+                    s.display_info.id,
+                    s.display_info.is_primary,
+                    s.display_info.width,
+                    s.display_info.height,
+                    s.display_info.x,
+                    s.display_info.y
+                ));
+                s
+            } else {
+                // Fallback: CG point lookup (same coord space as NSEvent.mouseLocation).
+                let (cx, cy) = macos::cursor_screen_point();
+                match Screen::from_point(cx, cy) {
+                    Ok(s) => {
+                        log(format!(
+                            "main: target via from_point = id={} primary={}",
+                            s.display_info.id, s.display_info.is_primary
+                        ));
+                        s
+                    }
+                    Err(e) => {
+                        log(format!(
+                            "main: cursor display lookup failed ({e}) — using primary/first"
+                        ));
+                        screens
+                            .iter()
+                            .find(|s| s.display_info.is_primary)
+                            .copied()
+                            .or_else(|| screens.first().copied())
+                            .ok_or("No screens found")?
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            screens
+                .iter()
+                .find(|s| s.display_info.is_primary)
+                .copied()
+                .or_else(|| screens.first().copied())
+                .ok_or("No screens found")?
+        }
+    };
+    let target_display_id = target_screen.display_info.id;
+
     log(format!(
-        "main: capture done in {:?} — {}x{} ({} bytes)",
-        capture_start.elapsed(),
-        img_buffer.width(),
-        img_buffer.height(),
-        img_buffer.as_raw().len()
+        "main: capturing target screen id={} only…",
+        target_screen.display_info.id
     ));
+    let capture_start = Instant::now();
+    let d = &target_screen.display_info;
+    let image = target_screen.capture()?;
+    log(format!(
+        "main: capture id={} done in {:?} — {}x{} ({} bytes) primary={}",
+        d.id,
+        capture_start.elapsed(),
+        image.width(),
+        image.height(),
+        image.as_raw().len(),
+        d.is_primary
+    ));
+    let mut captures = vec![CapturedDisplay {
+        image,
+        id: d.id,
+        x: d.x,
+        y: d.y,
+        width: d.width,
+        height: d.height,
+        scale_factor: d.scale_factor,
+        is_primary: d.is_primary,
+    }];
 
     log("main: creating EventLoop");
     let event_loop = EventLoop::new();
@@ -647,67 +1045,216 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         macos::prepare_app();
     }
 
-    log("main: building window (decorations=false, visible=false)");
-    let window = WindowBuilder::new()
-        .with_title("Moomer")
-        .with_decorations(false)
-        .with_visible(false)
-        .with_position(PhysicalPosition::new(0, 0))
-        .build(&event_loop)?;
-    log("main: window built");
+    let monitors: Vec<_> = event_loop.available_monitors().collect();
+    log(format!("main: winit reports {} monitor(s)", monitors.len()));
+    for (i, m) in monitors.iter().enumerate() {
+        let pos = m.position();
+        let size = m.size();
+        log(format!(
+            "main: monitor[{i}] name={:?} pos=({},{}) size={}x{} scale={:.2}",
+            m.name(),
+            pos.x,
+            pos.y,
+            size.width,
+            size.height,
+            m.scale_factor()
+        ));
+    }
 
+    // Place the (single) capture on the winit monitor with the same display id.
+    // Never fuzzy-match onto another monitor — that put external captures on the laptop.
+    let mut used_captures = vec![false; captures.len()];
+    // (pos, size, capture, optional NSScreen* for macOS frame placement)
+    let mut pairs: Vec<(
+        PhysicalPosition<i32>,
+        PhysicalSize<u32>,
+        CapturedDisplay,
+        Option<*mut std::ffi::c_void>,
+    )> = Vec::new();
+
+    fn take_capture(captures: &mut [CapturedDisplay], idx: usize) -> CapturedDisplay {
+        std::mem::replace(
+            &mut captures[idx],
+            CapturedDisplay {
+                image: image::RgbaImage::new(1, 1),
+                id: 0,
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+        )
+    }
+
+    // Authoritative NSScreen for the target display (do not trust mismatched winit handles).
+    #[cfg(target_os = "macos")]
+    let target_ns_screen = macos::ns_screen_for_display_id(target_display_id);
+    #[cfg(not(target_os = "macos"))]
+    let target_ns_screen: Option<*mut std::ffi::c_void> = None;
+
+    // Prefer the winit monitor whose native_id == target display id.
+    #[cfg(target_os = "macos")]
+    let matched_monitor = monitors.iter().find(|m| m.native_id() == target_display_id);
+    #[cfg(not(target_os = "macos"))]
+    let matched_monitor = monitors.iter().find(|m| {
+        let mut used = used_captures.clone();
+        match_capture_for_monitor(m, &captures, &used).is_some()
+    });
+
+    if let Some(m) = matched_monitor {
+        if let Some(ci) = match_capture_for_monitor(m, &captures, &used_captures) {
+            used_captures[ci] = true;
+            let cap = take_capture(&mut captures, ci);
+            #[cfg(target_os = "macos")]
+            let ns_screen = target_ns_screen.or_else(|| m.ns_screen());
+            #[cfg(not(target_os = "macos"))]
+            let ns_screen: Option<*mut std::ffi::c_void> = None;
+            log(format!(
+                "main: paired capture id={} ({}x{} primary={}) → monitor native/pos=({},{}) size={}x{} ns_screen={:?}",
+                cap.id,
+                cap.image.width(),
+                cap.image.height(),
+                cap.is_primary,
+                m.position().x,
+                m.position().y,
+                m.size().width,
+                m.size().height,
+                ns_screen
+            ));
+            pairs.push((m.position(), m.size(), cap, ns_screen));
+        }
+    } else {
+        log(format!(
+            "main: WARNING no winit monitor with native_id={target_display_id}"
+        ));
+    }
+
+    // If still unpaired: place using capture geometry + authoritative NSScreen.
+    for (i, cap) in captures.into_iter().enumerate() {
+        if used_captures[i] {
+            continue;
+        }
+        let (pw, ph) = physical_dims(&cap);
+        let pos = PhysicalPosition::new(
+            (cap.x as f64 * cap.scale_factor as f64).round() as i32,
+            (cap.y as f64 * cap.scale_factor as f64).round() as i32,
+        );
+        let size = PhysicalSize::new(pw.max(1), ph.max(1));
+        log(format!(
+            "main: capture id={} unpaired — placing at ({},{}) size={}x{} with target NSScreen",
+            cap.id, pos.x, pos.y, size.width, size.height
+        ));
+        pairs.push((pos, size, cap, target_ns_screen));
+    }
+
+    if pairs.is_empty() {
+        return Err("No displays to overlay".into());
+    }
+
+    log(format!("main: building {} overlay window(s)", pairs.len()));
+    let mut overlays: Vec<Overlay> = Vec::with_capacity(pairs.len());
+    // Keep preferred NSScreen per overlay for re-configure after show.
+    let mut overlay_screens: Vec<Option<*mut std::ffi::c_void>> = Vec::with_capacity(pairs.len());
+
+    for (i, (pos, mon_size, cap, ns_screen)) in pairs.into_iter().enumerate() {
+        let (pw, ph) = physical_dims(&cap);
+        log(format!(
+            "main: overlay[{i}] display_id={} primary={} capture={}x{} pos=({},{}) size={}x{}",
+            cap.id,
+            cap.is_primary,
+            pw,
+            ph,
+            pos.x,
+            pos.y,
+            mon_size.width,
+            mon_size.height
+        ));
+
+        let window = WindowBuilder::new()
+            .with_title(if cap.is_primary {
+                "Moomer".into()
+            } else {
+                format!("Moomer ({})", cap.id)
+            })
+            .with_decorations(false)
+            .with_visible(false)
+            .with_position(pos)
+            .with_inner_size(PhysicalSize::new(
+                mon_size.width.max(1),
+                mon_size.height.max(1),
+            ))
+            .build(&event_loop)?;
+
+        #[cfg(target_os = "macos")]
+        {
+            log(format!("main: configure_overlay_window[{i}]"));
+            macos::configure_overlay_window(&window, ns_screen);
+            macos::dump_winit_window(&format!("main: after configure[{i}]"), &window);
+        }
+
+        let window_size = window.inner_size();
+        let surface_width = window_size.width.max(1);
+        let surface_height = window_size.height.max(1);
+        log(format!(
+            "main: creating Pixels[{i}] surface {surface_width}x{surface_height}"
+        ));
+        let surface_texture = SurfaceTexture::new(surface_width, surface_height, &window);
+        let pixels = Pixels::new(surface_width, surface_height, surface_texture)?;
+
+        overlays.push(Overlay {
+            window,
+            pixels,
+            surface_width,
+            surface_height,
+            screenshot: cap.image,
+            is_primary: cap.is_primary,
+            display_id: cap.id,
+        });
+        overlay_screens.push(ns_screen);
+    }
+
+    // Show + front all overlays.
     #[cfg(target_os = "macos")]
     {
-        // Overlay config BEFORE showing — join all Spaces, high level, cover screen.
-        // Intentionally NOT using set_simple_fullscreen (it changes app presentation
-        // options and bounces focus/Space to the launcher).
-        log("main: configure_overlay_window");
-        macos::configure_overlay_window(&window);
-        macos::dump_winit_window("main: after configure", &window);
-
-        log("main: set_visible(true)");
-        window.set_visible(true);
-
-        log("main: force_overlay_front");
-        macos::force_overlay_front(&window);
-
-        // Re-apply after show (winit can clobber level/behavior).
-        log("main: re-configure + re-front after show");
-        macos::configure_overlay_window(&window);
-        macos::force_overlay_front(&window);
-        macos::dump_winit_window("main: final window state", &window);
+        for (i, o) in overlays.iter().enumerate() {
+            log(format!("main: set_visible(true) overlay[{i}] id={}", o.display_id));
+            o.window.set_visible(true);
+        }
+        log("main: force_overlay_front all");
+        force_all_front(&overlays);
+        // Re-apply after show (winit can clobber level/behavior/frame).
+        for (i, o) in overlays.iter().enumerate() {
+            log(format!("main: re-configure overlay[{i}]"));
+            macos::configure_overlay_window(&o.window, overlay_screens[i]);
+        }
+        force_all_front(&overlays);
+        for (i, o) in overlays.iter().enumerate() {
+            macos::dump_winit_window(&format!("main: final overlay[{i}]"), &o.window);
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        window.set_visible(true);
-        window.focus_window();
+        for o in &overlays {
+            o.window.set_visible(true);
+            o.window.focus_window();
+        }
     }
-
-    let window_size = window.inner_size();
-    let mut surface_width = window_size.width.max(1);
-    let mut surface_height = window_size.height.max(1);
-    log(format!(
-        "main: creating Pixels surface {surface_width}x{surface_height}"
-    ));
-    let surface_texture = SurfaceTexture::new(surface_width, surface_height, &window);
-    let pixels_start = Instant::now();
-    let mut pixels = Pixels::new(surface_width, surface_height, surface_texture)?;
-    log(format!(
-        "main: Pixels ready in {:?}",
-        pixels_start.elapsed()
-    ));
 
     let mut view_state = ViewState::new();
     let mut redraw_count: u32 = 0;
-    let mut logged_first_redraw = false;
+    let mut logged_first_redraw: HashMap<WindowId, bool> = HashMap::new();
     // Raycast (and friends) often re-activate themselves right after spawning us.
-    // For a short window, steal focus back.
     let focus_guard_until = Instant::now() + std::time::Duration::from_millis(1500);
     let mut focus_reclaims: u32 = 0;
 
-    window.request_redraw();
-    log("main: entering event loop (press q to quit)");
+    request_redraw_all(&overlays);
+    log(format!(
+        "main: entering event loop with {} overlay(s) (press q to quit)",
+        overlays.len()
+    ));
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -717,189 +1264,214 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 use winit::event::StartCause;
                 if matches!(cause, StartCause::Init) {
                     log(format!("event: NewEvents({cause:?})"));
-                    #[cfg(target_os = "macos")]
-                    {
-                        log("event: Init — force_overlay_front");
-                        macos::force_overlay_front(&window);
+                    log("event: Init — force all overlays front");
+                    force_all_front(&overlays);
+                }
+            }
+            Event::WindowEvent { window_id, event } => {
+                let Some(idx) = overlays.iter().position(|o| o.id() == window_id) else {
+                    return;
+                };
+
+                match event {
+                    WindowEvent::CloseRequested => {
+                        log(format!(
+                            "event: CloseRequested on display_id={}",
+                            overlays[idx].display_id
+                        ));
+                        restore_and_exit(&previous_app, control_flow);
+                    }
+                    WindowEvent::Focused(focused) => {
+                        log(format!(
+                            "event: Focused({focused}) display_id={}",
+                            overlays[idx].display_id
+                        ));
+                        #[cfg(target_os = "macos")]
+                        {
+                            macos::dump_winit_window(
+                                "event: Focused dump",
+                                &overlays[idx].window,
+                            );
+                            if !focused
+                                && Instant::now() < focus_guard_until
+                                && focus_reclaims < 8
+                            {
+                                focus_reclaims += 1;
+                                log(format!(
+                                    "event: lost focus during guard window — reclaim #{focus_reclaims}"
+                                ));
+                                force_all_front(&overlays);
+                            }
+                        }
+                    }
+                    WindowEvent::Occluded(occluded) => {
+                        log(format!(
+                            "event: Occluded({occluded}) display_id={}",
+                            overlays[idx].display_id
+                        ));
+                    }
+                    WindowEvent::Resized(new_size) => {
+                        log(format!(
+                            "event: Resized {}x{} display_id={} scale_factor={:?}",
+                            new_size.width,
+                            new_size.height,
+                            overlays[idx].display_id,
+                            overlays[idx].window.scale_factor()
+                        ));
+                        if new_size.width > 0 && new_size.height > 0 {
+                            let o = &mut overlays[idx];
+                            o.surface_width = new_size.width;
+                            o.surface_height = new_size.height;
+                            match o.pixels.resize_surface(o.surface_width, o.surface_height) {
+                                Ok(()) => log("event: resize_surface ok"),
+                                Err(e) => log(format!("event: resize_surface ERR {e}")),
+                            }
+                            match o.pixels.resize_buffer(o.surface_width, o.surface_height) {
+                                Ok(()) => log("event: resize_buffer ok"),
+                                Err(e) => log(format!("event: resize_buffer ERR {e}")),
+                            }
+                            o.window.request_redraw();
+                        } else {
+                            log("event: Resized ignored (zero dimension)");
+                        }
+                    }
+                    WindowEvent::Moved(pos) => {
+                        log(format!(
+                            "event: Moved ({}, {}) display_id={}",
+                            pos.x, pos.y, overlays[idx].display_id
+                        ));
+                    }
+                    WindowEvent::CursorMoved { position, .. } => {
+                        view_state.last_cursor_pos = (position.x as f32, position.y as f32);
+                        view_state.active_window = Some(window_id);
+
+                        if let Some((start_x, start_y)) = view_state.drag_start {
+                            let dx = position.x as f32 - start_x;
+                            let dy = position.y as f32 - start_y;
+                            view_state.offset_x += dx;
+                            view_state.offset_y += dy;
+                            view_state.drag_start = Some((position.x as f32, position.y as f32));
+                            request_redraw_all(&overlays);
+                        }
+                    }
+                    WindowEvent::MouseInput { state, button, .. } => {
+                        log(format!(
+                            "event: MouseInput {button:?} {state:?} display_id={}",
+                            overlays[idx].display_id
+                        ));
+                        match state {
+                            ElementState::Pressed => {
+                                if button == winit::event::MouseButton::Left {
+                                    view_state.drag_start = Some(view_state.last_cursor_pos);
+                                    view_state.active_window = Some(window_id);
+                                }
+                            }
+                            ElementState::Released => {
+                                view_state.drag_start = None;
+                            }
+                        }
+                    }
+                    WindowEvent::MouseWheel { delta, phase, .. } => {
+                        if phase == TouchPhase::Moved || phase == TouchPhase::Started {
+                            view_state.active_window = Some(window_id);
+                            match delta {
+                                MouseScrollDelta::LineDelta(_, y) => {
+                                    apply_zoom(&mut view_state, 1.0 + (y * 0.1));
+                                    request_redraw_all(&overlays);
+                                }
+                                MouseScrollDelta::PixelDelta(pos) => {
+                                    let zoom_delta = pos.y as f32;
+                                    if zoom_delta.abs() > 0.1 {
+                                        apply_zoom(
+                                            &mut view_state,
+                                            1.0 + (zoom_delta * 0.005),
+                                        );
+                                    }
+                                    request_redraw_all(&overlays);
+                                }
+                            }
+                        }
+                    }
+                    WindowEvent::KeyboardInput { input, .. } => {
+                        if input.state == ElementState::Pressed {
+                            log(format!(
+                                "event: KeyPressed virtual={:?} scancode={} display_id={}",
+                                input.virtual_keycode,
+                                input.scancode,
+                                overlays[idx].display_id
+                            ));
+                            if let Some(VirtualKeyCode::Q) = input.virtual_keycode {
+                                log("event: quit key (q)");
+                                restore_and_exit(&previous_app, control_flow);
+                            }
+                        }
+                    }
+                    WindowEvent::ScaleFactorChanged {
+                        scale_factor,
+                        new_inner_size,
+                    } => {
+                        log(format!(
+                            "event: ScaleFactorChanged scale={scale_factor} new_inner={}x{} display_id={}",
+                            new_inner_size.width,
+                            new_inner_size.height,
+                            overlays[idx].display_id
+                        ));
+                    }
+                    WindowEvent::ModifiersChanged(_)
+                    | WindowEvent::CursorEntered { .. }
+                    | WindowEvent::CursorLeft { .. }
+                    | WindowEvent::AxisMotion { .. }
+                    | WindowEvent::Touch(_)
+                    | WindowEvent::ReceivedCharacter(_) => {}
+                    other => {
+                        log(format!("event: WindowEvent::{other:?}"));
                     }
                 }
             }
-            Event::WindowEvent { event, .. } => match event {
-                WindowEvent::CloseRequested => {
-                    log("event: CloseRequested");
-                    #[cfg(target_os = "macos")]
-                    if let Some(ref app) = previous_app {
-                        log(format!(
-                            "event: restoring previous app {} (pid {})",
-                            app.name, app.pid
-                        ));
-                        macos::activate_app_by_pid(app.pid);
-                    } else {
-                        log("event: no previous_app to restore");
-                    }
-                    *control_flow = ControlFlow::Exit;
-                }
-                WindowEvent::Focused(focused) => {
-                    log(format!("event: Focused({focused})"));
-                    #[cfg(target_os = "macos")]
-                    {
-                        macos::dump_winit_window("event: Focused dump", &window);
-                        if !focused && Instant::now() < focus_guard_until && focus_reclaims < 8 {
-                            focus_reclaims += 1;
-                            log(format!(
-                                "event: lost focus during guard window — reclaim #{focus_reclaims}"
-                            ));
-                            macos::force_overlay_front(&window);
-                        }
-                    }
-                }
-                WindowEvent::Occluded(occluded) => {
-                    log(format!("event: Occluded({occluded})"));
-                }
-                WindowEvent::Resized(new_size) => {
-                    log(format!(
-                        "event: Resized {}x{} (scale_factor={:?})",
-                        new_size.width,
-                        new_size.height,
-                        window.scale_factor()
-                    ));
-                    if new_size.width > 0 && new_size.height > 0 {
-                        surface_width = new_size.width;
-                        surface_height = new_size.height;
-                        match pixels.resize_surface(surface_width, surface_height) {
-                            Ok(()) => log("event: resize_surface ok"),
-                            Err(e) => log(format!("event: resize_surface ERR {e}")),
-                        }
-                        match pixels.resize_buffer(surface_width, surface_height) {
-                            Ok(()) => log("event: resize_buffer ok"),
-                            Err(e) => log(format!("event: resize_buffer ERR {e}")),
-                        }
-                        window.request_redraw();
-                    } else {
-                        log("event: Resized ignored (zero dimension)");
-                    }
-                }
-                WindowEvent::Moved(pos) => {
-                    log(format!("event: Moved ({}, {})", pos.x, pos.y));
-                }
-                WindowEvent::CursorMoved { position, .. } => {
-                    view_state.last_cursor_pos = (position.x as f32, position.y as f32);
-
-                    if let Some((start_x, start_y)) = view_state.drag_start {
-                        let dx = position.x as f32 - start_x;
-                        let dy = position.y as f32 - start_y;
-                        view_state.offset_x += dx;
-                        view_state.offset_y += dy;
-                        view_state.drag_start = Some((position.x as f32, position.y as f32));
-                        window.request_redraw();
-                    }
-                }
-                WindowEvent::MouseInput { state, button, .. } => {
-                    log(format!("event: MouseInput {button:?} {state:?}"));
-                    match state {
-                        ElementState::Pressed => {
-                            if button == winit::event::MouseButton::Left {
-                                view_state.drag_start = Some(view_state.last_cursor_pos);
-                            }
-                        }
-                        ElementState::Released => {
-                            view_state.drag_start = None;
-                        }
-                    }
-                }
-                WindowEvent::MouseWheel { delta, phase, .. } => {
-                    if phase == TouchPhase::Moved || phase == TouchPhase::Started {
-                        match delta {
-                            MouseScrollDelta::LineDelta(_, y) => {
-                                apply_zoom(&mut view_state, 1.0 + (y * 0.1));
-                                window.request_redraw();
-                            }
-                            MouseScrollDelta::PixelDelta(pos) => {
-                                let zoom_delta = pos.y as f32;
-                                if zoom_delta.abs() > 0.1 {
-                                    apply_zoom(&mut view_state, 1.0 + (zoom_delta * 0.005));
-                                }
-                                window.request_redraw();
-                            }
-                        }
-                    }
-                }
-                WindowEvent::KeyboardInput { input, .. } => {
-                    if input.state == ElementState::Pressed {
-                        log(format!(
-                            "event: KeyPressed virtual={:?} scancode={}",
-                            input.virtual_keycode, input.scancode
-                        ));
-                        if let Some(VirtualKeyCode::Q) = input.virtual_keycode {
-                            log("event: quit key (q)");
-                            #[cfg(target_os = "macos")]
-                            if let Some(ref app) = previous_app {
-                                log(format!(
-                                    "event: restoring previous app {} (pid {})",
-                                    app.name, app.pid
-                                ));
-                                macos::activate_app_by_pid(app.pid);
-                            } else {
-                                log("event: no previous_app to restore");
-                            }
-                            *control_flow = ControlFlow::Exit;
-                        }
-                    }
-                }
-                WindowEvent::ScaleFactorChanged {
-                    scale_factor,
-                    new_inner_size,
-                } => {
-                    log(format!(
-                        "event: ScaleFactorChanged scale={scale_factor} new_inner={}x{}",
-                        new_inner_size.width, new_inner_size.height
-                    ));
-                }
-                WindowEvent::ModifiersChanged(_)
-                | WindowEvent::CursorEntered { .. }
-                | WindowEvent::CursorLeft { .. }
-                | WindowEvent::AxisMotion { .. }
-                | WindowEvent::Touch(_)
-                | WindowEvent::ReceivedCharacter(_) => {}
-                other => {
-                    log(format!("event: WindowEvent::{other:?}"));
-                }
-            },
-            Event::RedrawRequested(_) => {
+            Event::RedrawRequested(window_id) => {
+                let Some(idx) = overlays.iter().position(|o| o.id() == window_id) else {
+                    return;
+                };
+                let o = &mut overlays[idx];
                 redraw_count += 1;
-                if !logged_first_redraw {
+                let first = !logged_first_redraw.get(&window_id).copied().unwrap_or(false);
+                if first {
+                    logged_first_redraw.insert(window_id, true);
                     log(format!(
-                        "event: first RedrawRequested — buffer {surface_width}x{surface_height}, zoom={}",
-                        view_state.zoom
+                        "event: first RedrawRequested display_id={} buffer {}x{} zoom={}",
+                        o.display_id, o.surface_width, o.surface_height, view_state.zoom
                     ));
                     #[cfg(target_os = "macos")]
-                    macos::dump_winit_window("event: first redraw window", &window);
-                    logged_first_redraw = true;
+                    macos::dump_winit_window("event: first redraw window", &o.window);
                 } else if redraw_count <= 3 || redraw_count % 120 == 0 {
                     log(format!(
-                        "event: RedrawRequested #{redraw_count} zoom={:.3} offset=({:.1},{:.1})",
-                        view_state.zoom, view_state.offset_x, view_state.offset_y
+                        "event: RedrawRequested #{redraw_count} display_id={} zoom={:.3} offset=({:.1},{:.1})",
+                        o.display_id, view_state.zoom, view_state.offset_x, view_state.offset_y
                     ));
                 }
                 let t0 = Instant::now();
                 render(
-                    pixels.frame_mut(),
-                    &img_buffer,
+                    o.pixels.frame_mut(),
+                    &o.screenshot,
                     &view_state,
-                    surface_width,
-                    surface_height,
+                    o.surface_width,
+                    o.surface_height,
                 );
                 let render_cpu = t0.elapsed();
-                match pixels.render() {
+                match o.pixels.render() {
                     Ok(()) => {
-                        if redraw_count <= 2 {
+                        if first || redraw_count <= 2 {
                             log(format!(
-                                "event: pixels.render ok (cpu fill {render_cpu:?})"
+                                "event: pixels.render ok display_id={} (cpu fill {render_cpu:?})",
+                                o.display_id
                             ));
                         }
                     }
                     Err(e) => {
-                        log(format!("event: pixels.render ERR {e} — exiting"));
+                        log(format!(
+                            "event: pixels.render ERR display_id={} {e} — exiting",
+                            o.display_id
+                        ));
                         *control_flow = ControlFlow::Exit;
                     }
                 }
