@@ -12,10 +12,11 @@ name = "moomer"
 path = "src/main.rs"
 
 [dependencies]
-screenshots = "0.8"
+# screenshots is unmaintained (future-incompat) and points users at xcap.
+xcap = "0.4"
 winit = "0.28"
 pixels = "0.13"
-image = "0.24"
+image = "0.25"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cocoa = "0.25"

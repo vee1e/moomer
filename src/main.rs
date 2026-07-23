@@ -2,8 +2,8 @@
 use moomer::best_capture_for_monitor;
 use moomer::{apply_zoom, physical_dims, ViewState};
 use pixels::{Pixels, SurfaceTexture};
-use screenshots::Screen;
 use std::collections::HashMap;
+use xcap::Monitor;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::Mutex;
@@ -887,57 +887,64 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(target_os = "macos"))]
     let previous_app: Option<macos_previous::PreviousApp> = None;
 
-    log("main: listing screens");
-    let screens = Screen::all()?;
-    log(format!("main: found {} screen(s)", screens.len()));
-    if screens.is_empty() {
+    log("main: listing monitors (xcap)");
+    let monitors = Monitor::all()?;
+    log(format!("main: found {} monitor(s)", monitors.len()));
+    if monitors.is_empty() {
         return Err("No screens found".into());
     }
-    for (i, s) in screens.iter().enumerate() {
-        let d = &s.display_info;
+    for (i, m) in monitors.iter().enumerate() {
         log(format!(
-            "main: screen[{i}] id={} {}x{} scale={:.2} origin=({},{}) primary={}",
-            d.id, d.width, d.height, d.scale_factor, d.x, d.y, d.is_primary
+            "main: monitor[{i}] id={} {}x{} scale={:.2} origin=({},{}) primary={}",
+            m.id()?,
+            m.width()?,
+            m.height()?,
+            m.scale_factor()?,
+            m.x()?,
+            m.y()?,
+            m.is_primary()?
         ));
     }
 
     // Only zoom the display under the cursor (falls back to primary).
-    let target_screen = {
+    let target_monitor = {
         #[cfg(target_os = "macos")]
         {
-            let by_id = macos::display_id_under_cursor()
-                .and_then(|id| screens.iter().find(|s| s.display_info.id == id).copied());
-            if let Some(s) = by_id {
+            let by_id = macos::display_id_under_cursor().and_then(|id| {
+                monitors.iter().find(|m| m.id().ok() == Some(id)).cloned()
+            });
+            if let Some(m) = by_id {
                 log(format!(
                     "main: target display under cursor = id={} primary={} {}x{} @ ({},{})",
-                    s.display_info.id,
-                    s.display_info.is_primary,
-                    s.display_info.width,
-                    s.display_info.height,
-                    s.display_info.x,
-                    s.display_info.y
+                    m.id()?,
+                    m.is_primary()?,
+                    m.width()?,
+                    m.height()?,
+                    m.x()?,
+                    m.y()?
                 ));
-                s
+                m
             } else {
                 // Fallback: CG point lookup (same coord space as NSEvent.mouseLocation).
                 let (cx, cy) = macos::cursor_screen_point();
-                match Screen::from_point(cx, cy) {
-                    Ok(s) => {
+                match Monitor::from_point(cx, cy) {
+                    Ok(m) => {
                         log(format!(
                             "main: target via from_point = id={} primary={}",
-                            s.display_info.id, s.display_info.is_primary
+                            m.id()?,
+                            m.is_primary()?
                         ));
-                        s
+                        m
                     }
                     Err(e) => {
                         log(format!(
                             "main: cursor display lookup failed ({e}) — using primary/first"
                         ));
-                        screens
+                        monitors
                             .iter()
-                            .find(|s| s.display_info.is_primary)
-                            .copied()
-                            .or_else(|| screens.first().copied())
+                            .find(|m| m.is_primary().unwrap_or(false))
+                            .cloned()
+                            .or_else(|| monitors.first().cloned())
                             .ok_or("No screens found")?
                     }
                 }
@@ -945,41 +952,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            screens
+            monitors
                 .iter()
-                .find(|s| s.display_info.is_primary)
-                .copied()
-                .or_else(|| screens.first().copied())
+                .find(|m| m.is_primary().unwrap_or(false))
+                .cloned()
+                .or_else(|| monitors.first().cloned())
                 .ok_or("No screens found")?
         }
     };
-    let target_display_id = target_screen.display_info.id;
+    let target_display_id = target_monitor.id()?;
 
     log(format!(
-        "main: capturing target screen id={} only…",
-        target_screen.display_info.id
+        "main: capturing target monitor id={target_display_id} only…"
     ));
     let capture_start = Instant::now();
-    let d = &target_screen.display_info;
-    let image = target_screen.capture()?;
+    let image = target_monitor.capture_image()?;
     log(format!(
         "main: capture id={} done in {:?} — {}x{} ({} bytes) primary={}",
-        d.id,
+        target_display_id,
         capture_start.elapsed(),
         image.width(),
         image.height(),
         image.as_raw().len(),
-        d.is_primary
+        target_monitor.is_primary()?
     ));
     let mut captures = vec![CapturedDisplay {
         image,
-        id: d.id,
-        x: d.x,
-        y: d.y,
-        width: d.width,
-        height: d.height,
-        scale_factor: d.scale_factor,
-        is_primary: d.is_primary,
+        id: target_display_id,
+        x: target_monitor.x()?,
+        y: target_monitor.y()?,
+        width: target_monitor.width()?,
+        height: target_monitor.height()?,
+        scale_factor: target_monitor.scale_factor()?,
+        is_primary: target_monitor.is_primary()?,
     }];
 
     log("main: creating EventLoop");

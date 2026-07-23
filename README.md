@@ -37,7 +37,7 @@ $ cargo build --release
 
 The following Rust crates are used:
 
-- `screenshots` - Screen capture
+- `xcap` - Screen capture (successor to unmaintained `screenshots`)
 - `winit` - Window management and input handling
 - `pixels` - Pixel buffer rendering
 - `image` - Image processing
