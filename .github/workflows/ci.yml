@@ -21,7 +21,7 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-  # Pure logic only — no windowing / screenshot deps, runs on Linux.
+  # Pure logic only — no GUI / capture deps (feature "gui" off).
   lib:
     name: clippy + test (lib)
     runs-on: ubuntu-latest
@@ -31,9 +31,7 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      # --lib only: pure logic, no GUI binary. (Do not use --all-targets / --tests
-      # here — those also compile the macOS-only binary target.)
-      - name: Clippy (lib)
-        run: cargo clippy --lib -- -D warnings
-      - name: Tests (lib)
-        run: cargo test --lib
+      - name: Clippy (lib, no gui)
+        run: cargo clippy --lib --no-default-features -- -D warnings
+      - name: Tests (lib, no gui)
+        run: cargo test --lib --no-default-features

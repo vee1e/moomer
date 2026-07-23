@@ -3,7 +3,6 @@ use moomer::best_capture_for_monitor;
 use moomer::{apply_zoom, physical_dims, ViewState};
 use pixels::{Pixels, SurfaceTexture};
 use std::collections::HashMap;
-use xcap::Monitor;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::Mutex;
@@ -16,6 +15,7 @@ use winit::{
     event_loop::{ControlFlow, EventLoop},
     window::{Window, WindowBuilder, WindowId},
 };
+use xcap::Monitor;
 
 /// Dual log: stderr + /tmp/moomer.log (so hotkey / Raycast launches still leave a trail).
 static LOG_FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
@@ -910,9 +910,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let target_monitor = {
         #[cfg(target_os = "macos")]
         {
-            let by_id = macos::display_id_under_cursor().and_then(|id| {
-                monitors.iter().find(|m| m.id().ok() == Some(id)).cloned()
-            });
+            let by_id = macos::display_id_under_cursor()
+                .and_then(|id| monitors.iter().find(|m| m.id().ok() == Some(id)).cloned());
             if let Some(m) = by_id {
                 log(format!(
                     "main: target display under cursor = id={} primary={} {}x{} @ ({},{})",

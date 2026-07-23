@@ -48,11 +48,12 @@ GitHub Actions (Linux) runs:
 
 ```bash
 $ cargo fmt --all -- --check
-$ cargo clippy --lib -- -D warnings
-$ cargo test --lib
+$ cargo clippy --lib --no-default-features -- -D warnings
+$ cargo test --lib --no-default-features
 ```
 
-Platform-independent logic lives in `src/lib.rs` so those jobs do not need macOS or a display.
+Platform-independent logic lives in `src/lib.rs`. The `gui` feature (default on) pulls in
+`xcap` / `winit` / `pixels` for the binary; CI disables it so Linux runners never need dbus/X11.
 
 ## Running
 
