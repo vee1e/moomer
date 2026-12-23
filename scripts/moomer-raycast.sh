@@ -7,17 +7,21 @@
 # @raycast.icon 🔍
 # @raycast.description Screenshot + zoom overlay (boomer-style)
 #
-# Keep the installed binary in sync after builds:
-#   cp -f target/release/moomer ~/.local/bin/moomer
+# Keep ~/.local/bin/moomer in sync with `make install`.
+# Prefer absolute path so Raycast's limited PATH still finds it.
 
 set -euo pipefail
 
 BIN="${MOOMER_BIN:-$HOME/.local/bin/moomer}"
-if [[ ! -x "$BIN" ]]; then
-  BIN="$(cd "$(dirname "$0")/.." && pwd)/target/release/moomer"
+
+# Detach from Raycast's process group so the GUI keeps running after the
+# script command "finishes". Raycast otherwise may kill the process tree.
+if command -v nohup >/dev/null 2>&1; then
+  nohup "$BIN" >>/tmp/moomer.raycast.out 2>&1 &
+  disown || true
+else
+  "$BIN" >>/tmp/moomer.raycast.out 2>&1 &
 fi
 
-# Detach from Raycast so the GUI keeps running after the script exits.
-nohup "$BIN" >>/tmp/moomer.raycast.out 2>&1 &
-disown || true
+# Raycast silent mode just needs a quick exit.
 exit 0
