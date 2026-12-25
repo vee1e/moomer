@@ -27,7 +27,7 @@ moomer
 - Zero-copy GPU `IOSurface` capture committed before the window appears (no blank-frame flicker)
 - Native Display P3 color matching with no color-profile flash
 - GPU-accelerated `CALayer` transforms for 120Hz ProMotion zoom and pan
-- Subtle launch indicator: accent-colored cursor ripple and screen-edge pulse on start
+- Crisp launch indicator: accent-colored cursor ripple on start
 - Zero external dependencies, single ~210-line `moomer.swift`, ~98 KB binary
 - Works over fullscreen Spaces and from Raycast Script Commands
 

@@ -49,6 +49,7 @@ final class OverlayWindow: NSWindow {
 
 final class OverlayView: NSView, NSWindowDelegate {
     private let imgLayer = CALayer()
+    private let scale: CGFloat
     private var state = ViewState()
     private var lastDrag: CGPoint?
     private let prevPID: pid_t?
@@ -56,6 +57,7 @@ final class OverlayView: NSView, NSWindowDelegate {
     private var reclaims = 0
 
     init(frame: NSRect, scale: CGFloat, prevPID: pid_t?) {
+        self.scale = scale
         self.prevPID = prevPID
         super.init(frame: frame)
         let root = CALayer()
@@ -71,38 +73,39 @@ final class OverlayView: NSView, NSWindowDelegate {
     required init?(coder: NSCoder) { fatalError() }
     override var acceptsFirstResponder: Bool { true }
 
-    func setImage(_ image: CGImage) {
-        CATransaction.begin(); CATransaction.setDisableActions(true)
-        imgLayer.contents = image
-        CATransaction.commit(); CATransaction.flush()
-    }
-
-    func playStartPulse(at point: CGPoint) {
+    func present(image: CGImage, pulseAt point: CGPoint) {
         guard let root = layer else { return }
         let accent = NSColor.controlAccentColor.cgColor
-        let ease = CAMediaTimingFunction(name: .easeOut)
+        let startPath = CGPath(ellipseIn: CGRect(x: -14, y: -14, width: 28, height: 28), transform: nil)
+        let endPath = CGPath(ellipseIn: CGRect(x: -58, y: -58, width: 116, height: 116), transform: nil)
 
-        let border = CALayer()
-        border.frame = bounds; border.borderWidth = 6; border.borderColor = accent; border.opacity = 0
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 0.95; fade.toValue = 0.0; fade.duration = 0.40; fade.timingFunction = ease
-        root.addSublayer(border); border.add(fade, forKey: "fade")
+        let halo = CAShapeLayer()
+        halo.position = point; halo.contentsScale = scale; halo.path = endPath
+        halo.fillColor = nil; halo.strokeColor = CGColor(gray: 0, alpha: 0.35); halo.lineWidth = 5.5; halo.opacity = 0
 
         let ring = CAShapeLayer()
-        ring.path = CGPath(ellipseIn: CGRect(x: -22, y: -22, width: 44, height: 44), transform: nil)
-        ring.position = point; ring.fillColor = nil; ring.strokeColor = accent; ring.lineWidth = 3.5
-        ring.shadowColor = CGColor.black; ring.shadowOpacity = 0.6; ring.shadowRadius = 5; ring.shadowOffset = .zero
-        ring.opacity = 0
-        let scale = CABasicAnimation(keyPath: "transform.scale")
-        scale.fromValue = 0.55; scale.toValue = 3.0
-        let ringFade = CABasicAnimation(keyPath: "opacity")
-        ringFade.fromValue = 1.0; ringFade.toValue = 0.0
-        let group = CAAnimationGroup()
-        group.animations = [scale, ringFade]; group.duration = 0.36; group.timingFunction = ease
-        root.addSublayer(ring); ring.add(group, forKey: "pulse")
+        ring.position = point; ring.contentsScale = scale; ring.path = endPath
+        ring.fillColor = accent.copy(alpha: 0.14); ring.strokeColor = accent; ring.lineWidth = 3.0; ring.opacity = 0
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-            border.removeFromSuperlayer(); ring.removeFromSuperlayer()
+        let pathAnim = CABasicAnimation(keyPath: "path")
+        pathAnim.fromValue = startPath; pathAnim.toValue = endPath
+        let fadeAnim = CABasicAnimation(keyPath: "opacity")
+        fadeAnim.fromValue = 0.95; fadeAnim.toValue = 0.0
+        let group = CAAnimationGroup()
+        group.animations = [pathAnim, fadeAnim]; group.duration = 0.30
+        group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        group.fillMode = .forwards; group.isRemovedOnCompletion = false
+
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        imgLayer.contents = image
+        root.addSublayer(halo); root.addSublayer(ring)
+        halo.add(group, forKey: "pulse"); ring.add(group, forKey: "pulse")
+        CATransaction.commit(); CATransaction.flush()
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            halo.removeFromSuperlayer(); ring.removeFromSuperlayer()
+            CATransaction.commit()
         }
     }
 
@@ -193,7 +196,7 @@ let screen = NSScreen.screens.first {
 let win = OverlayWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
 win.setFrame(screen.frame, display: false)
 win.level = .screenSaver; win.colorSpace = screen.colorSpace
-win.backgroundColor = .clear; win.isOpaque = false; win.hasShadow = false
+win.backgroundColor = .black; win.isOpaque = true; win.hasShadow = false
 win.hidesOnDeactivate = false; win.animationBehavior = .none
 win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
 
@@ -205,9 +208,8 @@ guard let image = captured else {
     fputs("moomer: failed to capture display \(dispID) (check Screen Recording permission)\n", stderr)
     exit(1)
 }
-view.setImage(image)
+let mouse = NSEvent.mouseLocation
+view.present(image: image, pulseAt: CGPoint(x: mouse.x - screen.frame.origin.x, y: mouse.y - screen.frame.origin.y))
 app.activate(ignoringOtherApps: true)
 win.orderFrontRegardless(); win.makeKeyAndOrderFront(nil)
-let mouse = NSEvent.mouseLocation
-view.playStartPulse(at: CGPoint(x: mouse.x - screen.frame.origin.x, y: mouse.y - screen.frame.origin.y))
 app.run()
